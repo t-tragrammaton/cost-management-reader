@@ -2,7 +2,9 @@
 
 Daily subscription cost is collected by a Python Azure Function, stored as Application Insights custom metrics, visualized in an Azure Workbook, and alerted through a log alert, Action Group, and Logic App email.
 
-This repository is source only. Deploy to Azure only when you already have credentials and a subscription.
+This repository is interview source. It is not deployed to Azure. The Bicep and Function App are here to read, review, and run locally. Do not deploy this project.
+
+Trust boundaries, failure modes, security controls, and the choice of deterministic alert thresholds are in [ARCHITECTURE_AND_THREAT_MODEL.md](ARCHITECTURE_AND_THREAT_MODEL.md).
 
 ## Architecture
 
@@ -59,23 +61,29 @@ The deploying principal needs permission to create role assignments (Owner or Us
 ## Repository layout
 
 ```
+ARCHITECTURE_AND_THREAT_MODEL.md  Trust boundaries, failure modes, controls, trade-offs
 bicep/main.bicep              All infrastructure in one resource group
 bicep/main.bicepparam         Demo parameters; no subscription ID
 bicep/modules/subscription-cost-reader.bicep  Subscription-scoped Cost Management Reader assignment
 src/function_app.py           Python v2 timer function
 src/cost_processing.py        Pydantic validation, Decimal math, states, HTML report
 src/host.json                 Functions host config
-src/requirements.txt          Runtime packages
+src/requirements.txt          Runtime packages, including pydantic
 src/local.settings.json.example  Local settings template with empty values
 src/.funcignore               Files excluded from publish
+tests/requirements.txt        Test dependency: pytest
+tests/conftest.py             Pytest path setup for src/
 tests/test_cost_processing.py Validation, Decimal, NEW_SPEND, exit code, and escaping tests
+tests/test_adversarial_cost.py  Adversarial pytest suite for malformed input, costs, NEW_SPEND, and XSS
 ```
 
-## Cost processing states and exit codes
+## Cost processing refactor
+
+`src/cost_processing.py` validates incoming cost JSON with pydantic and does billing math with `decimal.Decimal`. The Function App queries yesterday and the previous day, builds that JSON, and publishes metrics only after validation succeeds.
 
 Incoming cost JSON must include `usage_date`, `currency`, `total_cost`, `previous_total`, and `costs_by_service`. Each service row needs `service_name`, `cost`, and `currency`. Validation rejects missing fields, negative costs, NaN or infinite amounts, and mixed currencies.
 
-Billing math uses `decimal.Decimal`. If `previous_total` is 0, the processor does not divide and emits state `NEW_SPEND`.
+If `previous_total` is 0, the processor does not divide and emits state `NEW_SPEND`. HTML reports escape every interpolated value. Run the processor with `python src/cost_processing.py cost.json`.
 
 | Exit code | Name | When |
 | --- | --- | --- |
@@ -84,11 +92,23 @@ Billing math uses `decimal.Decimal`. If `previous_total` is 0, the processor doe
 | 2 | CRITICAL | Valid input and `DailyTotalCost` is greater than 50, matching the log alert threshold |
 | 3 | INVALID_INPUT | JSON or field validation failed |
 
-HTML reports escape every interpolated value. Run the processor with `python src/cost_processing.py cost.json`.
+## Tests
+
+Install runtime packages and the pytest dependency from the repository root:
+
+```bash
+python3 -m pip install -r src/requirements.txt -r tests/requirements.txt
+python3 -m pytest tests -v
+python3 -m unittest discover -s tests -v
+```
+
+`tests/test_cost_processing.py` is the original unittest module. `tests/test_adversarial_cost.py` is the adversarial pytest suite: malformed JSON and missing fields expect exit code 3; negative costs are rejected; numeric string costs are accepted and non-numeric string costs are rejected; a zero previous baseline must emit `NEW_SPEND` without `ZeroDivisionError`; a service name of `<script>alert(1)</script>` must be escaped in HTML.
 
 ## Deploy
 
-Prerequisites: Azure CLI, Azure Functions Core Tools, Python 3.11, and a signed-in account that can create the resource group and role assignments.
+This interview repository is not deployed to Azure. The steps below describe the source templates only. Do not run them for this project.
+
+Prerequisites if the source were deployed: Azure CLI, Azure Functions Core Tools, Python 3.11, and a signed-in account that can create the resource group and role assignments.
 
 1. Sign in and select the demo subscription:
 
@@ -145,18 +165,13 @@ pip install -r requirements.txt
 cp local.settings.json.example local.settings.json
 ```
 
-Fill `local.settings.json` with your development values. Do not commit that file. Local runs use your developer identity through `DefaultAzureCredential` (`az login`). Application Insights AAD ingestion still requires Monitoring Metrics Publisher on the target resource.
+Fill `local.settings.json` with your development values. Do not commit that file. Local runs use your developer identity through `DefaultAzureCredential` (`az login`). Application Insights AAD ingestion still requires Monitoring Metrics Publisher on the target resource. This interview repository is not deployed to Azure.
 
 ```bash
 func start
 ```
 
-Run the cost-processing tests from the repository root:
-
-```bash
-python3 -m pip install -r src/requirements.txt
-python3 -m unittest discover -s tests -v
-```
+Run pytest as described in **Tests**.
 
 ## Gotchas
 
