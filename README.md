@@ -61,6 +61,7 @@ The deploying principal needs permission to create role assignments (Owner or Us
 ## Repository layout
 
 ```
+.github/workflows/ci.yml      GitHub Actions: install deps and run pytest
 ARCHITECTURE_AND_THREAT_MODEL.md  Trust boundaries, failure modes, controls, trade-offs
 bicep/main.bicep              All infrastructure in one resource group
 bicep/main.bicepparam         Demo parameters; no subscription ID
