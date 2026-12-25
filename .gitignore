@@ -1,0 +1,30 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Azure Functions local settings and packages
+local.settings.json
+.python_packages/
+.python_packages
+bin/
+obj/
+
+# Azurite / local storage
+__blobstorage__/
+__queuestorage__/
+__azurite_db*__.json
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+
+# Bicep build output
+*.json.bak
+main.json
