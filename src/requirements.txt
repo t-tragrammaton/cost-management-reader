@@ -1,0 +1,6 @@
+azure-functions
+azure-identity
+azure-mgmt-costmanagement
+azure-monitor-opentelemetry-exporter
+opentelemetry-api
+opentelemetry-sdk
