@@ -22,8 +22,8 @@ flowchart LR
 
 1. A Consumption-plan Function App runs `collect_daily_cost` every day at 08:00.
 2. The function authenticates with `DefaultAzureCredential` and the user-assigned managed identity (`AZURE_CLIENT_ID`).
-3. `azure-mgmt-costmanagement` queries yesterday's total ActualCost and cost grouped by `ServiceName` for `AZURE_SUBSCRIPTION_ID`.
-4. Values are exported as Application Insights custom metrics `DailyTotalCost` and `CostByService` (the service name is a `ServiceName` dimension).
+3. `azure-mgmt-costmanagement` queries yesterday's total ActualCost and cost grouped by `ServiceName` for `AZURE_SUBSCRIPTION_ID`, plus the previous day's total as the spend baseline.
+4. Query results are validated with pydantic and processed with `decimal.Decimal`. Values are then exported as Application Insights custom metrics `DailyTotalCost` and `CostByService` (the service name is a `ServiceName` dimension).
 5. A scheduled query rule fires when `DailyTotalCost` is greater than 50.
 6. The Action Group POSTs the common alert schema to the Logic App HTTP trigger. The Logic App parses the JSON and sends email through a placeholder Office 365 connection.
 7. The workbook queries App Insights for a `DailyTotalCost` timechart and a `CostByService` pie chart.
@@ -63,11 +63,28 @@ bicep/main.bicep              All infrastructure in one resource group
 bicep/main.bicepparam         Demo parameters; no subscription ID
 bicep/modules/subscription-cost-reader.bicep  Subscription-scoped Cost Management Reader assignment
 src/function_app.py           Python v2 timer function
+src/cost_processing.py        Pydantic validation, Decimal math, states, HTML report
 src/host.json                 Functions host config
 src/requirements.txt          Runtime packages
 src/local.settings.json.example  Local settings template with empty values
 src/.funcignore               Files excluded from publish
+tests/test_cost_processing.py Validation, Decimal, NEW_SPEND, exit code, and escaping tests
 ```
+
+## Cost processing states and exit codes
+
+Incoming cost JSON must include `usage_date`, `currency`, `total_cost`, `previous_total`, and `costs_by_service`. Each service row needs `service_name`, `cost`, and `currency`. Validation rejects missing fields, negative costs, NaN or infinite amounts, and mixed currencies.
+
+Billing math uses `decimal.Decimal`. If `previous_total` is 0, the processor does not divide and emits state `NEW_SPEND`.
+
+| Exit code | Name | When |
+| --- | --- | --- |
+| 0 | OK | Valid input, previous spend is not zero, and `DailyTotalCost` is not above 50 |
+| 1 | WARNING | Valid input in `NEW_SPEND` (previous spend is 0) and total is not above 50 |
+| 2 | CRITICAL | Valid input and `DailyTotalCost` is greater than 50, matching the log alert threshold |
+| 3 | INVALID_INPUT | JSON or field validation failed |
+
+HTML reports escape every interpolated value. Run the processor with `python src/cost_processing.py cost.json`.
 
 ## Deploy
 
@@ -134,6 +151,13 @@ Fill `local.settings.json` with your development values. Do not commit that file
 func start
 ```
 
+Run the cost-processing tests from the repository root:
+
+```bash
+python3 -m pip install -r src/requirements.txt
+python3 -m unittest discover -s tests -v
+```
+
 ## Gotchas
 
 - **Cost data lag.** Cost Management ActualCost for "yesterday" is often incomplete at 08:00. Totals can rise later in the day. The 08:00 schedule matches the spec; it is not a guarantee that yesterday has settled.
@@ -151,5 +175,6 @@ func start
 - **Logic App callback URL.** `listCallbackUrl` embeds a shared access signature. Treat Action Group webhook configuration as sensitive. The URL is not written to source or README outputs.
 - **Query API throttling.** Cost Management enforces query processing unit limits. The function retries HTTP 429/503 a few times, then fails the invocation so the timer monitor can retry.
 - **Free-tier spend.** The template uses Consumption Function and Logic Apps, Standard_LRS storage, 30-day Log Analytics retention, and a 1 GB daily workspace cap. Application Insights and Log Analytics still bill for ingested data after free grants are exhausted.
-- **Empty cost days.** If Cost Management returns no rows, the function publishes `DailyTotalCost=0` so the workbook still has a point.
+- **Empty cost days.** If Cost Management returns no rows, the function publishes `DailyTotalCost=0` so the workbook still has a point. A previous-day total of 0 produces `NEW_SPEND` instead of a divide-by-zero percent change.
+- **Invalid cost input.** Negative amounts, NaN, missing fields, or mixed currencies fail validation. The Function App does not publish metrics for that run.
 - **Workbook pie chart window.** The pie chart sums the max daily `CostByService` value per service in the selected time range. Narrow the workbook time range to one day to see a single day's split.
