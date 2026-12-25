@@ -2,14 +2,17 @@
 
 Queries yesterday's subscription cost with a managed identity, then publishes
 DailyTotalCost and CostByService as Application Insights custom metrics.
+Incoming query results are validated with pydantic and processed with Decimal.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import azure.functions as func
@@ -28,12 +31,21 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 
+from cost_processing import (
+    InvalidCostInput,
+    parse_cost_amount,
+    parse_cost_payload,
+    payload_from_query,
+    process_cost_payload,
+)
+
 app = func.FunctionApp()
 logger = logging.getLogger(__name__)
 
 METRIC_DAILY_TOTAL = "DailyTotalCost"
 METRIC_COST_BY_SERVICE = "CostByService"
 COST_QUERY_MAX_ATTEMPTS = 4
+ZERO = Decimal("0")
 
 
 def _utc_yesterday_window(now: datetime | None = None) -> tuple[datetime, datetime, str]:
@@ -61,6 +73,18 @@ def _column_index(columns: list[Any], *names: str) -> int | None:
         if idx is not None:
             return idx
     return None
+
+
+def _decimal_from_api(value: Any) -> Decimal:
+    """Convert a Cost Management cell to Decimal without binary float math."""
+    if value is None or value == "":
+        return ZERO
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        raise InvalidCostInput("Cost Management returned a non-finite cost.")
+    try:
+        return parse_cost_amount(value if not isinstance(value, float) else str(value))
+    except (ValueError, InvalidOperation) as exc:
+        raise InvalidCostInput(f"Cost Management returned an invalid cost: {value!r}") from exc
 
 
 def _query_usage(client: CostManagementClient, scope: str, query: QueryDefinition) -> Any:
@@ -95,13 +119,8 @@ def _query_usage(client: CostManagementClient, scope: str, query: QueryDefinitio
     raise RuntimeError("Cost Management query failed") from last_error
 
 
-def query_yesterday_costs(credential: DefaultAzureCredential) -> tuple[float, dict[str, float], str, str]:
-    """Return (total_cost, cost_by_service, currency, usage_date)."""
-    yesterday_start, today_start, usage_date = _utc_yesterday_window()
-    scope = _subscription_scope()
-    client = CostManagementClient(credential)
-
-    time_period = QueryTimePeriod(from_property=yesterday_start, to=today_start)
+def _cost_queries(start: datetime, end: datetime) -> tuple[QueryDefinition, QueryDefinition]:
+    time_period = QueryTimePeriod(from_property=start, to=end)
     total_query = QueryDefinition(
         type="ActualCost",
         timeframe="Custom",
@@ -121,20 +140,21 @@ def query_yesterday_costs(credential: DefaultAzureCredential) -> tuple[float, di
             grouping=[QueryGrouping(type="Dimension", name="ServiceName")],
         ),
     )
+    return total_query, by_service_query
 
-    total_result = _query_usage(client, scope, total_query)
-    service_result = _query_usage(client, scope, by_service_query)
 
-    total_cost = 0.0
+def _parse_cost_results(total_result: Any, service_result: Any) -> tuple[Decimal, dict[str, Decimal], str, dict[str, str]]:
+    total_cost = ZERO
     currency = ""
     if total_result.rows:
         cost_idx = _column_index(total_result.columns, "Cost", "PreTaxCost", "totalCost") or 0
         currency_idx = _column_index(total_result.columns, "Currency")
-        total_cost = float(total_result.rows[0][cost_idx] or 0)
+        total_cost = _decimal_from_api(total_result.rows[0][cost_idx])
         if currency_idx is not None:
             currency = str(total_result.rows[0][currency_idx] or "")
 
-    cost_by_service: dict[str, float] = {}
+    cost_by_service: dict[str, Decimal] = {}
+    service_currencies: dict[str, str] = {}
     if service_result.rows:
         cost_idx = _column_index(service_result.columns, "Cost", "PreTaxCost", "totalCost") or 0
         service_idx = _column_index(service_result.columns, "ServiceName")
@@ -143,21 +163,80 @@ def query_yesterday_costs(credential: DefaultAzureCredential) -> tuple[float, di
             raise RuntimeError("Cost Management response did not include a ServiceName column.")
         for row in service_result.rows:
             service_name = str(row[service_idx] or "Unknown")
-            amount = float(row[cost_idx] or 0)
-            cost_by_service[service_name] = cost_by_service.get(service_name, 0.0) + amount
-            if not currency and currency_idx is not None:
-                currency = str(row[currency_idx] or "")
+            amount = _decimal_from_api(row[cost_idx])
+            cost_by_service[service_name] = cost_by_service.get(service_name, ZERO) + amount
+            if currency_idx is not None:
+                row_currency = str(row[currency_idx] or "")
+                if row_currency:
+                    existing = service_currencies.get(service_name)
+                    if existing and existing != row_currency:
+                        raise InvalidCostInput(
+                            f"mixed currencies are not allowed for service {service_name}"
+                        )
+                    service_currencies[service_name] = row_currency
+                    if not currency:
+                        currency = row_currency
 
     if not cost_by_service and total_cost:
         cost_by_service["Unknown"] = total_cost
 
-    return total_cost, cost_by_service, currency, usage_date
+    return total_cost, cost_by_service, currency, service_currencies
+
+
+def query_costs_for_window(
+    client: CostManagementClient,
+    scope: str,
+    start: datetime,
+    end: datetime,
+) -> tuple[Decimal, dict[str, Decimal], str, dict[str, str]]:
+    total_query, by_service_query = _cost_queries(start, end)
+    total_result = _query_usage(client, scope, total_query)
+    service_result = _query_usage(client, scope, by_service_query)
+    return _parse_cost_results(total_result, service_result)
+
+
+def query_yesterday_costs(
+    credential: DefaultAzureCredential,
+) -> tuple[Decimal, dict[str, Decimal], str, str, Decimal]:
+    """Return (total_cost, cost_by_service, currency, usage_date, previous_total)."""
+    yesterday_start, today_start, usage_date = _utc_yesterday_window()
+    previous_start = yesterday_start - timedelta(days=1)
+    scope = _subscription_scope()
+    client = CostManagementClient(credential)
+
+    total_cost, cost_by_service, currency, service_currencies = query_costs_for_window(
+        client, scope, yesterday_start, today_start
+    )
+    previous_total, _previous_by_service, previous_currency, _previous_currencies = query_costs_for_window(
+        client, scope, previous_start, yesterday_start
+    )
+    if currency and previous_currency and currency != previous_currency:
+        raise InvalidCostInput(
+            f"mixed currencies are not allowed: yesterday is {currency}, previous day is {previous_currency}"
+        )
+
+    payload = payload_from_query(
+        usage_date=usage_date,
+        currency=currency,
+        total_cost=total_cost,
+        previous_total=previous_total,
+        cost_by_service=cost_by_service,
+        service_currencies=service_currencies,
+    )
+    validated = parse_cost_payload(payload)
+    return (
+        validated.total_cost,
+        {row.service_name: row.cost for row in validated.costs_by_service},
+        validated.currency,
+        validated.usage_date,
+        validated.previous_total,
+    )
 
 
 def publish_cost_metrics(
     credential: DefaultAzureCredential,
-    total_cost: float,
-    cost_by_service: dict[str, float],
+    total_cost: Decimal,
+    cost_by_service: dict[str, Decimal],
     currency: str,
     usage_date: str,
 ) -> None:
@@ -186,9 +265,10 @@ def publish_cost_metrics(
     )
 
     common_attrs = {"UsageDate": usage_date, "Currency": currency or "Unknown"}
-    daily_gauge.set(total_cost, common_attrs)
+    # OpenTelemetry gauges accept float; billing math stays in Decimal until this boundary.
+    daily_gauge.set(float(total_cost), common_attrs)
     for service_name, amount in sorted(cost_by_service.items()):
-        service_gauge.set(amount, {**common_attrs, "ServiceName": service_name})
+        service_gauge.set(float(amount), {**common_attrs, "ServiceName": service_name})
 
     flushed = provider.force_flush(timeout_millis=30000)
     provider.shutdown()
@@ -202,14 +282,32 @@ def collect_daily_cost(timer: func.TimerRequest) -> None:
         logger.warning("Daily cost timer is past due; collecting yesterday's cost anyway.")
 
     credential = DefaultAzureCredential()
-    total_cost, cost_by_service, currency, usage_date = query_yesterday_costs(credential)
-    publish_cost_metrics(credential, total_cost, cost_by_service, currency, usage_date)
+    try:
+        total_cost, cost_by_service, currency, usage_date, previous_total = query_yesterday_costs(credential)
+        payload = parse_cost_payload(
+            payload_from_query(
+                usage_date=usage_date,
+                currency=currency,
+                total_cost=total_cost,
+                previous_total=previous_total,
+                cost_by_service=cost_by_service,
+            )
+        )
+        result = process_cost_payload(payload)
+    except InvalidCostInput:
+        logger.exception("Rejected invalid cost input; metrics were not published.")
+        raise
+
+    publish_cost_metrics(credential, result.total_cost, cost_by_service, currency, usage_date)
 
     logger.info(
-        "Published %s=%s %s and %s service rows for %s",
+        "Published %s=%s %s and %s service rows for %s state=%s severity=%s exit_code=%s",
         METRIC_DAILY_TOTAL,
-        f"{total_cost:.4f}",
+        format(result.total_cost, "f"),
         currency or "currency-unknown",
         len(cost_by_service),
         usage_date,
+        result.state.value,
+        result.severity.value,
+        result.exit_code,
     )

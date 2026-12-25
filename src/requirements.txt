@@ -4,3 +4,4 @@ azure-mgmt-costmanagement
 azure-monitor-opentelemetry-exporter
 opentelemetry-api
 opentelemetry-sdk
+pydantic>=2.0
